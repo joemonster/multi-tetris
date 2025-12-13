@@ -1,4 +1,5 @@
 import PartySocket from "partysocket";
+import { TetrominoType } from "@/app/types/game.types";
 
 let socket: PartySocket | null = null;
 
@@ -43,4 +44,37 @@ export interface GameUpdateData {
   level: number;
   gameOver: boolean;
   nickname: string; // Nickname of the player sending this update
+}
+
+// Game start message with shared piece sequence
+export interface GameStartData {
+  type: 'game_start';
+  roomId: string;
+  opponent: string;
+  playerNickname: string;
+  startTime: number;
+  pieceSequence: TetrominoType[]; // Shared piece sequence for multiplayer
+}
+
+// Rematch start message with new piece sequence
+export interface RematchStartData {
+  type: 'rematch_start';
+  roomId: string;
+  opponent: string;
+  playerNickname: string;
+  startTime: number;
+  pieceSequence: TetrominoType[]; // New shared piece sequence for rematch
+}
+
+// Pieces extended message (when server generates more pieces)
+export interface PiecesExtendedData {
+  type: 'pieces_extended';
+  newPieces: TetrominoType[];
+  startIndex: number;
+}
+
+// Piece used message (client → server)
+export interface PieceUsedData {
+  type: 'piece_used';
+  pieceIndex: number;
 }

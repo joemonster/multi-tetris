@@ -1,5 +1,23 @@
 import type * as Party from "partykit/server";
 
+// Tetromino types (must match client)
+type TetrominoType = 'I' | 'O' | 'T' | 'S' | 'Z' | 'J' | 'L';
+const TETROMINO_TYPES: TetrominoType[] = ['I', 'O', 'T', 'S', 'Z', 'J', 'L'];
+
+// Generate random piece sequence
+const generatePieceSequence = (count: number): TetrominoType[] => {
+  const sequence: TetrominoType[] = [];
+  for (let i = 0; i < count; i++) {
+    sequence.push(TETROMINO_TYPES[Math.floor(Math.random() * TETROMINO_TYPES.length)]);
+  }
+  return sequence;
+};
+
+// Constants for piece sequence management
+const INITIAL_SEQUENCE_SIZE = 100;
+const SEQUENCE_REFILL_THRESHOLD = 80;
+const SEQUENCE_REFILL_AMOUNT = 100;
+
 // Types
 interface Player {
   odniecie: string;
@@ -21,6 +39,9 @@ interface GameRoom {
     playerId: string;
     timestamp: number;
   };
+  // Shared piece sequence for both players
+  pieceSequence: TetrominoType[];
+  playerPieceIndex: Map<string, number>; // Track each player's position in the sequence
 }
 
 interface Message {
@@ -132,6 +153,44 @@ export default class TetrisServer implements Party.Server {
       case 'rematch_reject':
         this.handleRematchReject(sender, data.roomId as string);
         break;
+      case 'piece_used':
+        this.handlePieceUsed(sender, data.pieceIndex as number);
+        break;
+    }
+  }
+
+  // Handle when a player uses a piece - check if we need to extend the sequence
+  handlePieceUsed(conn: Party.Connection, pieceIndex: number) {
+    const roomId = this.playerRooms.get(conn.id);
+    if (!roomId) return;
+
+    const game = this.games.get(roomId);
+    if (!game) return;
+
+    // Update player's piece index
+    game.playerPieceIndex.set(conn.id, pieceIndex);
+
+    // Check if any player is approaching the end of the sequence
+    const maxIndex = Math.max(...Array.from(game.playerPieceIndex.values()));
+
+    if (maxIndex >= game.pieceSequence.length - SEQUENCE_REFILL_THRESHOLD) {
+      // Generate more pieces
+      const newPieces = generatePieceSequence(SEQUENCE_REFILL_AMOUNT);
+      game.pieceSequence.push(...newPieces);
+
+      console.log(`Extended piece sequence for room ${roomId} to ${game.pieceSequence.length} pieces`);
+
+      // Notify both players about the extended sequence
+      game.players.forEach((playerId) => {
+        const playerConn = this.playerConnections.get(playerId);
+        if (playerConn) {
+          playerConn.send(JSON.stringify({
+            type: 'pieces_extended',
+            newPieces,
+            startIndex: game.pieceSequence.length - SEQUENCE_REFILL_AMOUNT
+          }));
+        }
+      });
     }
   }
 
@@ -583,6 +642,9 @@ export default class TetrisServer implements Party.Server {
     this.queue.delete(player1Id);
     this.queue.delete(player2Id);
 
+    // Generate shared piece sequence for both players
+    const pieceSequence = generatePieceSequence(INITIAL_SEQUENCE_SIZE);
+
     // Create room with match time
     const matchFoundTime = Date.now();
     const roomId = Math.random().toString(36).substring(2, 8).toUpperCase();
@@ -595,6 +657,8 @@ export default class TetrisServer implements Party.Server {
       playerLines: new Map(),
       playerLevels: new Map(),
       timeLimitEnded: new Set(),
+      pieceSequence,
+      playerPieceIndex: new Map([[player1Id, 0], [player2Id, 0]]),
     });
 
     this.playerRooms.set(player1Id, roomId);
@@ -625,7 +689,7 @@ export default class TetrisServer implements Party.Server {
       }));
     }
 
-    console.log(`Match: ${roomId} - ${player1Data.nickname} vs ${player2Data.nickname}`);
+    console.log(`Match: ${roomId} - ${player1Data.nickname} vs ${player2Data.nickname} (sequence: ${pieceSequence.slice(0, 5).join(',')}...)`);
 
     // Start game after countdown
     setTimeout(() => {
@@ -643,7 +707,8 @@ export default class TetrisServer implements Party.Server {
           roomId,
           opponent: player2Data.nickname,
           playerNickname: player1Data.nickname, // Send player's own nickname from server
-          startTime
+          startTime,
+          pieceSequence // Send the shared piece sequence
         }));
       }
       if (conn2) {
@@ -652,7 +717,8 @@ export default class TetrisServer implements Party.Server {
           roomId,
           opponent: player1Data.nickname,
           playerNickname: player2Data.nickname, // Send player's own nickname from server
-          startTime
+          startTime,
+          pieceSequence // Send the shared piece sequence
         }));
       }
     }, 3000);
@@ -715,6 +781,9 @@ export default class TetrisServer implements Party.Server {
 
     console.log(`Rematch accepted in ${roomId}`);
 
+    // Generate new shared piece sequence for rematch
+    const pieceSequence = generatePieceSequence(INITIAL_SEQUENCE_SIZE);
+
     // Reset game state for rematch
     game.gameOverPlayers.clear();
     game.playerScores.clear();
@@ -722,8 +791,12 @@ export default class TetrisServer implements Party.Server {
     game.playerLevels.clear();
     game.timeLimitEnded.clear();
     game.rematchRequested = undefined;
+    game.pieceSequence = pieceSequence;
+    game.playerPieceIndex = new Map(game.players.map(id => [id, 0]));
     const newStartTime = Date.now();
     game.startTime = newStartTime;
+
+    console.log(`Rematch sequence for ${roomId}: ${pieceSequence.slice(0, 5).join(',')}...`);
 
     // Notify both players to restart
     game.players.forEach((playerId, index) => {
@@ -737,6 +810,7 @@ export default class TetrisServer implements Party.Server {
           opponent: opponentNickname,
           playerNickname: playerNickname, // Send player's own nickname from server
           startTime: newStartTime,
+          pieceSequence, // Send the new shared piece sequence
         }));
       }
     });
