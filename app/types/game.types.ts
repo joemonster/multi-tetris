@@ -76,3 +76,15 @@ export const BOARD_HEIGHT = 20;
 export const INITIAL_SPEED = 1000; // ms
 export const SPEED_INCREMENT = 50; // ms faster per level
 export const LINES_PER_LEVEL = 10;
+
+// Multiplayer piece sequence configuration
+export interface PieceSequenceConfig {
+  sequence: TetrominoType[];
+  onPieceUsed?: (index: number) => void; // Called when a piece is consumed
+  onSequenceExtended?: (newPieces: TetrominoType[], startIndex: number) => void; // Callback to extend sequence
+}
+
+// Extended game state for multiplayer with shared pieces
+export interface MultiplayerGameState extends GameState {
+  pieceIndex: number; // Current position in the shared piece sequence
+}

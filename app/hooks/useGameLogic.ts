@@ -5,7 +5,7 @@ import {
   GameState,
   CurrentPiece,
   TetrominoType,
-  BOARD_WIDTH,
+  PieceSequenceConfig,
 } from '../types/game.types';
 import { TETROMINOS, getRandomTetromino, rotateShape } from '../utils/tetrominos';
 import {
@@ -36,9 +36,14 @@ const saveHighScore = (score: number): void => {
   }
 };
 
+// Extended game state with piece index for multiplayer
+interface ExtendedGameState extends GameState {
+  pieceIndex: number; // Current position in the piece sequence (for multiplayer)
+}
+
 // Create initial game state - use 'T' as default to avoid hydration mismatch
 // The actual random piece will be set on client-side mount
-const createInitialState = (): GameState => ({
+const createInitialState = (): ExtendedGameState => ({
   board: createEmptyBoard(),
   currentPiece: null,
   nextPiece: 'T',
@@ -49,6 +54,7 @@ const createInitialState = (): GameState => ({
   isPaused: false,
   isPlaying: false,
   highScore: 0,
+  pieceIndex: 0,
 });
 
 // Create a new piece from type
@@ -63,24 +69,71 @@ const createPiece = (type: TetrominoType): CurrentPiece => {
   };
 };
 
-export const useGameLogic = () => {
-  const [gameState, setGameState] = useState<GameState>(createInitialState);
+// Props for useGameLogic hook
+interface UseGameLogicProps {
+  pieceSequence?: PieceSequenceConfig; // Optional piece sequence for multiplayer
+}
+
+export const useGameLogic = (props?: UseGameLogicProps) => {
+  const { pieceSequence } = props || {};
+
+  const [gameState, setGameState] = useState<ExtendedGameState>(createInitialState);
   const gameLoopRef = useRef<number | null>(null);
   const lastTickRef = useRef<number>(0);
   const lockTimerRef = useRef<NodeJS.Timeout | null>(null);
 
+  // Store piece sequence in ref to avoid stale closures
+  const pieceSequenceRef = useRef<TetrominoType[]>(pieceSequence?.sequence || []);
+  const onPieceUsedRef = useRef(pieceSequence?.onPieceUsed);
+
+  // Update refs when props change
+  useEffect(() => {
+    if (pieceSequence?.sequence) {
+      pieceSequenceRef.current = pieceSequence.sequence;
+    }
+    onPieceUsedRef.current = pieceSequence?.onPieceUsed;
+  }, [pieceSequence]);
+
+  // Get next piece - from sequence if available, otherwise random
+  const getNextPiece = useCallback((index: number): TetrominoType => {
+    if (pieceSequenceRef.current.length > 0 && index < pieceSequenceRef.current.length) {
+      return pieceSequenceRef.current[index];
+    }
+    return getRandomTetromino();
+  }, []);
+
   // Load high score and set initial random piece on mount (client-side only)
+  // Only for solo mode - multiplayer will set pieces from sequence
   useEffect(() => {
     const highScore = getStoredHighScore();
-    const nextPiece = getRandomTetromino();
-    setGameState(prev => ({ ...prev, highScore, nextPiece }));
-  }, []);
+    // Only set random piece if not in multiplayer mode
+    if (!pieceSequence?.sequence || pieceSequence.sequence.length === 0) {
+      const nextPiece = getRandomTetromino();
+      setGameState(prev => ({ ...prev, highScore, nextPiece }));
+    } else {
+      // Multiplayer mode - use first piece from sequence
+      setGameState(prev => ({
+        ...prev,
+        highScore,
+        nextPiece: pieceSequence.sequence[0] || 'T',
+        pieceIndex: 0
+      }));
+    }
+  }, [pieceSequence?.sequence]);
 
   // Spawn a new piece
   const spawnPiece = useCallback(() => {
     setGameState(prev => {
       const newPiece = createPiece(prev.nextPiece);
-      const nextPiece = getRandomTetromino();
+
+      // Get next piece from sequence or random
+      const newPieceIndex = prev.pieceIndex + 1;
+      const nextPiece = getNextPiece(newPieceIndex);
+
+      // Notify server about piece usage (for multiplayer sequence management)
+      if (onPieceUsedRef.current && pieceSequenceRef.current.length > 0) {
+        onPieceUsedRef.current(newPieceIndex);
+      }
 
       // Check if game is over - piece can't be placed at its spawn position
       if (!isValidPosition(prev.board, newPiece.shape, newPiece.position)) {
@@ -101,9 +154,10 @@ export const useGameLogic = () => {
         ...prev,
         currentPiece: newPiece,
         nextPiece,
+        pieceIndex: newPieceIndex,
       };
     });
-  }, []);
+  }, [getNextPiece]);
 
   // Lock the current piece and check for lines
   const lockPiece = useCallback(() => {
@@ -428,14 +482,19 @@ export const useGameLogic = () => {
       clearTimeout(lockTimerRef.current);
       lockTimerRef.current = null;
     }
+
+    // Get first piece from sequence or random
+    const firstPiece = getNextPiece(0);
+
     setGameState(prev => ({
       ...createInitialState(),
       highScore: prev.highScore,
       isPlaying: true,
-      nextPiece: getRandomTetromino(),
+      nextPiece: firstPiece,
+      pieceIndex: 0,
     }));
     setTimeout(spawnPiece, 100);
-  }, [spawnPiece]);
+  }, [spawnPiece, getNextPiece]);
 
   // End game (stop playing but keep state)
   const endGame = useCallback(() => {
@@ -514,6 +573,22 @@ export const useGameLogic = () => {
     };
   }, [gameState.isPlaying, gameState.isPaused, gameState.gameOver, gameState.level, moveDown, checkLock]);
 
+  // Extend the piece sequence (called when server sends more pieces)
+  const extendPieceSequence = useCallback((newPieces: TetrominoType[]) => {
+    pieceSequenceRef.current = [...pieceSequenceRef.current, ...newPieces];
+  }, []);
+
+  // Update the piece sequence (for rematch with new sequence)
+  const setPieceSequence = useCallback((newSequence: TetrominoType[]) => {
+    pieceSequenceRef.current = newSequence;
+    // Reset piece index and set first piece
+    setGameState(prev => ({
+      ...prev,
+      pieceIndex: 0,
+      nextPiece: newSequence[0] || 'T',
+    }));
+  }, []);
+
   return {
     gameState,
     actions: {
@@ -527,5 +602,8 @@ export const useGameLogic = () => {
       resetGame,
       endGame,
     },
+    // Multiplayer helpers
+    extendPieceSequence,
+    setPieceSequence,
   };
 };

@@ -1,10 +1,11 @@
 'use client';
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useGameLogic } from '../useGameLogic';
 import { useSocket } from './useSocket';
 import { OpponentState, GameUpdateData } from '../../lib/socket/client';
 import { useDebug } from '../../contexts/DebugContext';
+import { TetrominoType, PieceSequenceConfig } from '../../types/game.types';
 
 interface UseMultiplayerGameProps {
   roomId: string;
@@ -12,10 +13,30 @@ interface UseMultiplayerGameProps {
 }
 
 export function useMultiplayerGame({ roomId, nickname }: UseMultiplayerGameProps) {
-  // Use existing game logic
-  const gameLogic = useGameLogic();
   const { socket, isConnected, emit, on, off } = useSocket();
   const { addLog } = useDebug();
+
+  // Shared piece sequence state
+  const [pieceSequence, setPieceSequence] = useState<TetrominoType[]>([]);
+
+  // Callback when a piece is used - notify server
+  const handlePieceUsed = useCallback((pieceIndex: number) => {
+    if (isConnected) {
+      emit('piece_used', { pieceIndex });
+    }
+  }, [isConnected, emit]);
+
+  // Configure piece sequence for useGameLogic
+  const pieceSequenceConfig = useMemo<PieceSequenceConfig | undefined>(() => {
+    if (pieceSequence.length === 0) return undefined;
+    return {
+      sequence: pieceSequence,
+      onPieceUsed: handlePieceUsed,
+    };
+  }, [pieceSequence, handlePieceUsed]);
+
+  // Use existing game logic with piece sequence
+  const gameLogic = useGameLogic({ pieceSequence: pieceSequenceConfig });
 
   // Multiplayer state
   const [opponentState, setOpponentState] = useState<OpponentState | null>(null);
@@ -186,16 +207,33 @@ export function useMultiplayerGame({ roomId, nickname }: UseMultiplayerGameProps
       });
     };
 
-    const handleGameStart = (data: { roomId: string; opponent?: string; playerNickname?: string; startTime?: number }) => {
+    const handleGameStart = (data: {
+      roomId: string;
+      opponent?: string;
+      playerNickname?: string;
+      startTime?: number;
+      pieceSequence?: TetrominoType[];
+    }) => {
       // Reset opponent state when starting new game
       setOpponentState(null);
       setIsOpponentDisconnected(false);
-      
+
       // Set player nickname from server - this is the authoritative nickname for this game
       if (data.playerNickname) {
         setPlayerNickname(data.playerNickname);
       }
-      
+
+      // Set shared piece sequence from server
+      if (data.pieceSequence && data.pieceSequence.length > 0) {
+        setPieceSequence(data.pieceSequence);
+        addLog({
+          type: 'event',
+          title: `Otrzymano sekwencję ${data.pieceSequence.length} klocków`,
+          data: { firstPieces: data.pieceSequence.slice(0, 5).join(',') },
+          color: 'blue',
+        });
+      }
+
       if (data.opponent) {
         // Set opponent nickname from server - keep it in state for this game session
         setOpponentNickname(data.opponent);
@@ -305,7 +343,13 @@ export function useMultiplayerGame({ roomId, nickname }: UseMultiplayerGameProps
       }, 1000);
     };
 
-    const handleRematchStart = (data: { roomId: string; opponent: string; playerNickname?: string; startTime: number }) => {
+    const handleRematchStart = (data: {
+      roomId: string;
+      opponent: string;
+      playerNickname?: string;
+      startTime: number;
+      pieceSequence?: TetrominoType[];
+    }) => {
       // Reset game state
       setGameEndData(null);
       setFinalPlayerScore(0);
@@ -320,12 +364,25 @@ export function useMultiplayerGame({ roomId, nickname }: UseMultiplayerGameProps
       setOpponentState(null);
       setOpponentNickname(data.opponent);
       setIsOpponentDisconnected(false);
-      
+
       // Set player nickname from server for rematch
       if (data.playerNickname) {
         setPlayerNickname(data.playerNickname);
       }
-      
+
+      // Set new shared piece sequence for rematch
+      if (data.pieceSequence && data.pieceSequence.length > 0) {
+        setPieceSequence(data.pieceSequence);
+        // Update game logic with new sequence
+        gameLogic.setPieceSequence(data.pieceSequence);
+        addLog({
+          type: 'event',
+          title: `Rematch: nowa sekwencja ${data.pieceSequence.length} klocków`,
+          data: { firstPieces: data.pieceSequence.slice(0, 5).join(',') },
+          color: 'blue',
+        });
+      }
+
       // Reset the ref flags for rematch
       gameStartTimeSetRef.current = false;
       timeLimitEndedRef.current = false;
@@ -362,6 +419,20 @@ export function useMultiplayerGame({ roomId, nickname }: UseMultiplayerGameProps
       }, 3000);
     };
 
+    // Handle extended piece sequence from server
+    const handlePiecesExtended = (data: { newPieces: TetrominoType[]; startIndex: number }) => {
+      // Add new pieces to the sequence
+      setPieceSequence(prev => [...prev, ...data.newPieces]);
+      // Also update game logic's sequence
+      gameLogic.extendPieceSequence(data.newPieces);
+      addLog({
+        type: 'event',
+        title: `Otrzymano ${data.newPieces.length} dodatkowych klocków`,
+        data: { startIndex: data.startIndex },
+        color: 'blue',
+      });
+    };
+
     on('opponent_update', handleOpponentUpdate);
     on('opponent_disconnected', handleOpponentDisconnected);
     on('opponent_reconnected', handleOpponentReconnected);
@@ -371,6 +442,7 @@ export function useMultiplayerGame({ roomId, nickname }: UseMultiplayerGameProps
     on('rematch_request', handleRematchRequest);
     on('rematch_start', handleRematchStart);
     on('rematch_rejected', handleRematchRejected);
+    on('pieces_extended', handlePiecesExtended);
 
     return () => {
       off('opponent_update');
@@ -382,8 +454,9 @@ export function useMultiplayerGame({ roomId, nickname }: UseMultiplayerGameProps
       off('rematch_request');
       off('rematch_start');
       off('rematch_rejected');
+      off('pieces_extended');
     };
-  }, [socket, on, off, gameLogic.actions, gameStarted, addLog]);
+  }, [socket, on, off, gameLogic.actions, gameLogic.extendPieceSequence, gameLogic.setPieceSequence, gameStarted, addLog]);
 
   // Leave game on unmount
   useEffect(() => {
